@@ -1,0 +1,11 @@
+*.vtu
+*.pvtu
+*.pvd
+*.jld2
+/test/data/
+/AGENTS.md
+/CLAUDE.md
+*.h5
+*.log
+.DS_Store
+examples/output
