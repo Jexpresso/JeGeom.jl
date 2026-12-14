@@ -29,6 +29,7 @@ include("test_periodic.jl")
 include("test_periodic3d.jl")
 include("test_p4est.jl")
 include("test_lnodes.jl")
+include("test_ncf.jl")
 if isdir(joinpath(@__DIR__, "data"))
     include("test_golden.jl")
 else

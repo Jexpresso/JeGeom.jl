@@ -17,6 +17,7 @@ mutable struct P4estForest{D,Dp,CT,TF} <: AbstractForest{D}
     md::MeshData{D,Dp,CT,TF}
     per::Union{Nothing,Periodicity}
     comm::MPI.Comm
+    scheme::Symbol   # :symmetric (periodic faces stay conforming) or :ncf
 end
 
 #---------------------------------------------------------------------------------
@@ -209,14 +210,16 @@ end
 
 function P4estForest(md::MeshData{2,Dp,Quad4,TF}, ctx::Context;
                      per::Union{Nothing,Periodicity} = md.periodicity,
-                     level::Integer = 0) where {Dp,TF}
+                     level::Integer = 0, scheme::Symbol = :symmetric) where {Dp,TF}
     P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    scheme in (:symmetric, :ncf) ||
+        error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
     conn = _p4est_connectivity_2d(md, per)
     p4est_connectivity_is_valid(conn) == 1 ||
         error("JeGeom: p4est connectivity is not valid.")
     p4 = p4est_new_ext(comm(ctx), conn, 0, level, true, 0, C_NULL, C_NULL)
     F = P4estForest{2,Dp,Quad4,TF}(Ptr{Cvoid}(p4), Ptr{Cvoid}(conn), md, per,
-                                   comm(ctx))
+                                   comm(ctx), scheme)
     finalizer(_finalize_p4est!, F)
     return F
 end
@@ -332,7 +335,7 @@ function refine!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
     for k in targets
         k in current || error("JeGeom: refine!: not a leaf: $k")
     end
-    if periodic && F.per !== nothing
+    if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _periodic_leaf_closure(F, Set(cells))
         targets = Set(_p4_key(c) for c in expanded if _p4_key(c) in current)
     end
@@ -363,7 +366,7 @@ function coarsen!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
         p = cell_parent(c)
         push!(parents, _p4_key(p))
     end
-    if periodic && F.per !== nothing
+    if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _coarsen_leaf_closure_p4(F, Set(cells))
         parents = Set(_p4_key(cell_parent(c)) for c in expanded
                       if c.level > 0 && _p4_key(c) in current)
@@ -384,7 +387,7 @@ function balance!(F::P4estForest{2}; max_rounds::Integer = 30)
     rounds = 0
     while true
         p4est_balance(Ptr{P4est.p4est_t}(F.p4), P4est.P4EST_CONNECT_FACE, C_NULL)
-        marks = _periodic_level_marks(F)
+        marks = F.scheme === :symmetric ? _periodic_level_marks(F) : Cell{2}[]
         isempty(marks) && return rounds
         rounds >= max_rounds &&
             error("JeGeom: balance!: no convergence after $max_rounds rounds.")
@@ -413,14 +416,16 @@ const _P8_TO_OUR_SLOT = (1, 2, 4, 3, 5, 6, 8, 7)
 
 function P4estForest(md::MeshData{3,Dp,Hex8,TF}, ctx::Context;
                      per::Union{Nothing,Periodicity} = md.periodicity,
-                     level::Integer = 0) where {Dp,TF}
+                     level::Integer = 0, scheme::Symbol = :symmetric) where {Dp,TF}
     P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    scheme in (:symmetric, :ncf) ||
+        error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
     conn = _p8est_connectivity_3d(md, per)
     P4est.p8est_connectivity_is_valid(conn) == 1 ||
         error("JeGeom: p8est connectivity is not valid.")
     p8 = P4est.p8est_new_ext(comm(ctx), conn, 0, level, true, 0, C_NULL, C_NULL)
     F = P4estForest{3,Dp,Hex8,TF}(Ptr{Cvoid}(p8), Ptr{Cvoid}(conn), md, per,
-                                  comm(ctx))
+                                  comm(ctx), scheme)
     finalizer(_finalize_p4est!, F)
     return F
 end
@@ -479,7 +484,7 @@ function refine!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
     for k in targets
         k in current || error("JeGeom: refine!: not a leaf: $k")
     end
-    if periodic && F.per !== nothing
+    if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _periodic_leaf_closure(F, Set(cells))
         targets = Set(_p4_key(c) for c in expanded if _p4_key(c) in current)
     end
@@ -509,7 +514,7 @@ function coarsen!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
         haskey(current, _p4_key(c)) || error("JeGeom: coarsen!: not a leaf: $c")
         push!(parents, _p4_key(cell_parent(c)))
     end
-    if periodic && F.per !== nothing
+    if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _coarsen_leaf_closure_p4(F, Set(cells))
         parents = Set(_p4_key(cell_parent(c)) for c in expanded
                       if c.level > 0 && _p4_key(c) in current)
@@ -530,7 +535,7 @@ function balance!(F::P4estForest{3}; max_rounds::Integer = 30)
     rounds = 0
     while true
         P4est.p8est_balance(Ptr{P4est.p8est_t}(F.p4), P4est.P8EST_CONNECT_FACE, C_NULL)
-        marks = _periodic_level_marks(F)
+        marks = F.scheme === :symmetric ? _periodic_level_marks(F) : Cell{3}[]
         isempty(marks) && return rounds
         rounds >= max_rounds &&
             error("JeGeom: balance!: no convergence after $max_rounds rounds.")
@@ -898,6 +903,19 @@ function _face_table_3d(F::P4estForest{3}, mesh::Ptr{P4est.p8est_mesh_t}, ghost)
         end
     end
     return out
+end
+
+"""
+    face_kind(F, cell, face) -> :periodic | :interior | :boundary
+
+Glue type of a leaf face (works for both periodic schemes).
+"""
+function face_kind(F::P4estForest{D}, c::Cell{D}, f::Integer) where {D}
+    fi = Int(f)
+    if (c.tree, fi) in _periodic_tree_faces(F) && _leaf_on_tree_face(c, fi)
+        return :periodic
+    end
+    return isempty(face_neighbors(F, c, f)) ? :boundary : :interior
 end
 
 function face_neighbors(F::P4estForest{D}, c::Cell{D}, f::Integer) where {D}

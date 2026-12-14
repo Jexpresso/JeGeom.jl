@@ -39,8 +39,11 @@
 
 ## 3. 自适应操作（方案 A）
 
-- `refine!(F, cells; periodic=true)`：标记的叶子 + 周期伙伴（传递闭包）一起加密，
-  周期面永远共形。
+- `scheme = :symmetric`（默认）/`:ncf`（见 `periodicity.md` §4.3）：`:symmetric`
+  下
+  `refine!(F, cells; periodic=true)` 标记的叶子 + 周期伙伴（传递闭包）一起加密，
+  周期面永远共形；`:ncf` 下周期面允许非协调，按普通 NCF 面处理（2:1 仍由
+  `balance!` 保证）。
 - `coarsen!(F, cells; periodic=true)`：先把标记提升为完整 family（四个兄弟都标），
   再让周期伙伴连同其 family 一起 coarsen。否则另一侧只剩部分孩子，周期面会
   非协调。
@@ -118,7 +121,14 @@ face-neighbour 表（`_face_table`）：
   （三线性插值、按坐标合并顶点、继承面 tag）均已实现；3D 周期方案 A 闭包暂未
   实现（需要 face-neighbor 查询），传 `periodic=true` 且有周期时会报错。
 
-## 8. 说明
+## 8. NCF 工具
+
+- `face_kind(F, c, f) -> :periodic | :interior | :boundary`（两个后端都有）。
+- `face_interpolation_weights(basis, nb, f)`（`amr/ncf.jl`）：从邻居面节点值到
+  本面节点值的 LGL 插值矩阵（2D 向量、3D 张量积 + 轴置换），对同层/悬挂/
+  周期面都适用，次数 ≤ nop 的多项式精确。
+
+## 9. 说明
 
 - Tri3/Tet4 只做线性读取/topology：SEM 高阶是张量积 LGL（Quad4/Hex8），
   没有三角形/四面体基。

@@ -6,7 +6,7 @@
 # stay conforming. See docs/periodicity.md.
 
 export QuadForest, forest_create, forest_from_cells, nleaves, forest_leaves
-export has_leaf, refine!, coarsen!, balance!, face_neighbors
+export has_leaf, refine!, coarsen!, balance!, face_neighbors, face_kind
 export forest_mesh, cell_coords, periodic_closure
 
 const _LMAX = 1 << max_forest_level
@@ -31,6 +31,7 @@ mutable struct QuadForest{Dp,TF} <: AbstractForest{2}
     edge_rep::Vector{Int32}     # edge id -> representative of its periodic orbit
     edge_periodic::Vector{Bool} # edge is glued to another edge by periodicity
     tree_cell::Vector{Int32}    # tree -> coarse cell index (1:ncell)
+    scheme::Symbol              # :symmetric (periodic faces stay conforming) or :ncf
 end
 
 function _shell_radius_or_nothing(m::Mesh{2,Dp}) where {Dp}
@@ -164,7 +165,10 @@ function coarse_faces(md::MeshData{2,Dp,Quad4,TF},
 end
 
 function QuadForest(md::MeshData{2,Dp,Quad4,TF},
-                    per::Union{Nothing,Periodicity} = md.periodicity) where {Dp,TF}
+                    per::Union{Nothing,Periodicity} = md.periodicity;
+                    scheme::Symbol = :symmetric) where {Dp,TF}
+    scheme in (:symmetric, :ncf) ||
+        error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
     m = md.mesh
     nt = ncell(m)
     cf = coarse_faces(md, per)
@@ -174,7 +178,7 @@ function QuadForest(md::MeshData{2,Dp,Quad4,TF},
     F = QuadForest{Dp,TF}(m, radius, cf.conn, leaves,
                           Dict{Tuple{Int,Int,Int32,Int32},Int32}(),
                           cf.face_edge, cf.face_sign, cf.face_tagv,
-                          cf.edge_rep, cf.edge_periodic, Int32.(1:nt))
+                          cf.edge_rep, cf.edge_periodic, Int32.(1:nt), scheme)
     _reindex!(F)
     return F
 end
@@ -219,8 +223,8 @@ has_leaf(F::QuadForest, c::Cell{2}) = haskey(F.index, cell_key(c))
 Uniform forest: every coarse cell is a tree, refined to `level`.
 """
 function forest_create(md::MeshData{2}, per::Union{Nothing,Periodicity} = md.periodicity,
-                       level::Integer = 0)
-    F = QuadForest(md, per)
+                       level::Integer = 0; scheme::Symbol = :symmetric)
+    F = QuadForest(md, per; scheme = scheme)
     level <= 0 && return F
     leaves = Cell{2}[]
     for t = 1:ncell(F.coarse)
@@ -251,8 +255,8 @@ end
 Build a forest whose leaves are exactly `cells` (restart / pre-refined input).
 """
 function forest_from_cells(md::MeshData{2}, per::Union{Nothing,Periodicity},
-                           cells::AbstractVector{Cell{2}})
-    F = QuadForest(md, per)
+                           cells::AbstractVector{Cell{2}}; scheme::Symbol = :symmetric)
+    F = QuadForest(md, per; scheme = scheme)
     leaves = sort!(collect(cells); by = cell_key)
     F.leaves = leaves
     _reindex!(F)
@@ -302,6 +306,21 @@ function _registry(F::QuadForest)
         end
     end
     return sides
+end
+
+"""
+    face_kind(F, cell, face) -> :periodic | :interior | :boundary
+
+Whether a leaf face lies on a periodic seam, meets interior neighbours, or is
+a domain boundary face.
+"""
+function face_kind(F::QuadForest, c::Cell{2}, f::Integer)
+    key, _ = _leaf_face_info(F, c, f)
+    if key[1] < 0 && F.edge_periodic[Int(-key[1])]
+        return :periodic
+    end
+    reg = _registry(F)
+    return isempty(_face_neighbors(reg, F, c, f)) ? :boundary : :interior
 end
 
 """
@@ -405,7 +424,7 @@ function refine!(F::QuadForest, cells::AbstractVector{Cell{2}}; periodic::Bool =
         c.level < max_forest_level || error("JeGeom: refine!: maximum level reached.")
         push!(targets, c)
     end
-    periodic && (targets = periodic_closure(F, targets))
+    periodic && F.scheme === :symmetric && (targets = periodic_closure(F, targets))
     newleaves = Cell{2}[]
     for c in F.leaves
         if c in targets
@@ -472,7 +491,7 @@ function coarsen!(F::QuadForest, cells::AbstractVector{Cell{2}}; periodic::Bool 
         c.level > 0 || continue
         push!(marked, c)
     end
-    periodic && (marked = _coarsen_closure(F, marked))
+    periodic && F.scheme === :symmetric && (marked = _coarsen_closure(F, marked))
     fam = Dict{Cell{2},Int}()
     for c in marked
         p = cell_parent(c)
@@ -524,8 +543,8 @@ function balance!(F::QuadForest; max_rounds::Integer = 30)
                     push!(marks, a.cell)
                 elseif b.cell.level < a.cell.level - 1
                     push!(marks, b.cell)
-                elseif key[1] < 0 && F.edge_periodic[Int(-key[1])] &&
-                       a.cell.level != b.cell.level
+                elseif F.scheme === :symmetric && key[1] < 0 &&
+                       F.edge_periodic[Int(-key[1])] && a.cell.level != b.cell.level
                     push!(marks, a.cell.level < b.cell.level ? a.cell : b.cell)
                 end
             end

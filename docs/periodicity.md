@@ -103,6 +103,22 @@ periodicity :: Periodicity
 方案 B 单元数最优，但工作量明显更大；**A 不阻塞 B**：接口里
 `FaceNeighbor` 已带周期变换，mortar 层不要假设周期面必须同层。
 
+**已实现（2026-12-14）**：
+- 森林 `scheme = :ncf`（`P4estForest` 与参考 `QuadForest`）：`refine!/coarsen!`
+  不做周期闭包、`balance!` 只做 2:1（p4est 的周期 glue 已在 connectivity 里，
+  2:1 自动跨周期面）；周期面两侧可以不同层。
+- `face_neighbors` 在周期 NCF 面上返回细侧 1 个粗邻居（切向 `scale=±0.5`）或
+  粗侧多个细邻居（`lo/hi` 为各自的子块，`scale=±2`），映射含周期 D4 置换；
+  2D 与参考后端逐项一致，3D 物理坐标 + 周期平移逐点吻合。
+- `face_kind(F, c, f)` 返回 `:periodic | :interior | :boundary`，CG 层据此区分
+  周期缝与普通内部面。
+- `face_interpolation_weights(basis, nb, f)`：由邻居面节点值得到本面节点值的
+  LGL 插值矩阵（同层映射为置换矩阵，粗/细为 2:1 悬挂插值，3D 为张量积 + 轴
+  置换），对邻居切向坐标中次数 ≤ nop 的多项式精确成立。
+
+**留给 Jexpresso CG 层**：把 face 插值矩阵、周期 DOF 轨道和内部 NCF 的
+IPc/IPp/mortar 组装成全局约束算符；AMR restart 保存周期+NCF 元数据。
+
 ## 5. 分区
 
 可选 `:periodic_aware` 模式：
@@ -150,4 +166,4 @@ periodicity :: Periodicity
 4. ✅ AMR 方案 A（周期感知标记）+ 森林 connectivity 的周期 glue（2D 森林）；
 5. ✅ 3D 面 D4 配对（Hex8 边界配对 + 顶点/边/面节点的 DOF 图）；
 6. ✅ 可选：`:periodic_aware` 分区（`partition_forest`）；
-7. ⬜ 可选（后续）：方案 B 的周期 NCF/mortar。
+7. ✅ 方案 B（周期 NCF）的网格/接口部分：`:ncf` 模式、`face_neighbors` 跨周期 NCF 面、`face_kind`、`face_interpolation_weights`；CG 约束组装在 Jexpresso 侧。
