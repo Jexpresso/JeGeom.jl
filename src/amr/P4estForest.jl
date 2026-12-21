@@ -9,7 +9,8 @@ using P4est: P4est, PointerWrapper, p4est_connectivity_new,
              p4est_refine, p4est_coarsen, p4est_balance
 import P4est
 
-export P4estForest, destroy!
+export P4estForest, destroy!, save_forest, load_forest, face_table
+export local_cells, partition!, global_first_quadrant
 
 mutable struct P4estForest{D,Dp,CT,TF} <: AbstractForest{D}
     p4::Ptr{Cvoid}
@@ -296,6 +297,36 @@ end
 
 nleaves(F::P4estForest) = Int(PointerWrapper(Ptr{P4est.p4est_t}(F.p4)).local_num_quadrants[])
 
+# Local p4est storage order (tree order, then quadrant order). This is the
+# order of the global quadrant indices from global_first_quadrant.
+function _p4_local_cells(F::P4estForest{2})
+    pw = PointerWrapper(Ptr{P4est.p4est_t}(F.p4))
+    arrp, nt, es = _p4est_tree_array(pw)
+    cells = Cell{2}[]
+    for i = 0:nt-1
+        trp = Ptr{P4est.p4est_tree_t}(arrp) + i * es
+        sa = unsafe_load(trp.quadrants)
+        qs = unsafe_wrap(Array, Ptr{P4est.p4est_quadrant_t}(sa.array), sa.elem_count)
+        for q in qs
+            push!(cells, Cell{2}((q.x, q.y), Int32(i + 1), Int8(q.level)))
+        end
+    end
+    return cells
+end
+
+local_cells(F::P4estForest{2}) = _p4_local_cells(F)
+
+function global_first_quadrant(F::P4estForest{2})
+    pw = PointerWrapper(Ptr{P4est.p4est_t}(F.p4))
+    np = Int(pw.mpisize[])
+    return copy(unsafe_wrap(Array, pw.global_first_quadrant, np + 1))
+end
+
+function partition!(F::P4estForest{2}; allow_coarsening::Bool = false)
+    P4est.p4est_partition(Ptr{P4est.p4est_t}(F.p4), Cint(allow_coarsening), C_NULL)
+    return F
+end
+
 #---------------------------------------------------------------------------------
 # adaptation
 #---------------------------------------------------------------------------------
@@ -309,7 +340,7 @@ function _p4_refine_cb_2d(p, tree, q)
 end
 
 function _p4_coarsen_cb_2d(p, tree, qs)
-    q0 = unsafe_load(unsafe_load(qs))
+    q0 = unsafe_load(qs)
     x = unsafe_load(q0.x)
     y = unsafe_load(q0.y)
     h = Int32(1) << (max_forest_level - Int(unsafe_load(q0.level)))
@@ -362,7 +393,7 @@ function coarsen!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
     current = Set(_p4_key(c) for c in forest_leaves(F))
     parents = Set{Tuple{Int,Int,Int32,Int32}}()
     for c in cells
-        haskey(current, _p4_key(c)) || error("JeGeom: coarsen!: not a leaf: $c")
+        (_p4_key(c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
         p = cell_parent(c)
         push!(parents, _p4_key(p))
     end
@@ -383,10 +414,11 @@ function coarsen!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
     return CellRelation[]
 end
 
-function balance!(F::P4estForest{2}; max_rounds::Integer = 30)
+function balance!(F::P4estForest{2}; max_rounds::Integer = 30, connect::Symbol = :face)
     rounds = 0
+    conn = connect === :full ? P4est.P4EST_CONNECT_FULL : P4est.P4EST_CONNECT_FACE
     while true
-        p4est_balance(Ptr{P4est.p4est_t}(F.p4), P4est.P4EST_CONNECT_FACE, C_NULL)
+        p4est_balance(Ptr{P4est.p4est_t}(F.p4), conn, C_NULL)
         marks = F.scheme === :symmetric ? _periodic_level_marks(F) : Cell{2}[]
         isempty(marks) && return rounds
         rounds >= max_rounds &&
@@ -400,7 +432,7 @@ end
 # geometry / output
 #---------------------------------------------------------------------------------
 function forest_mesh(F::P4estForest{2})
-    Fv = forest_from_cells(F.md, F.per, forest_leaves(F))
+    Fv = forest_from_cells(F.md, F.per, forest_leaves(F); scheme = F.scheme)
     return forest_mesh(Fv)
 end
 
@@ -457,6 +489,34 @@ end
 nleaves(F::P4estForest{3}) =
     Int(PointerWrapper(Ptr{P4est.p8est_t}(F.p4)).local_num_quadrants[])
 
+function _p4_local_cells(F::P4estForest{3})
+    pw = PointerWrapper(Ptr{P4est.p8est_t}(F.p4))
+    arrp, nt, es = _p4est_tree_array(pw)
+    cells = Cell{3}[]
+    for i = 0:nt-1
+        trp = Ptr{P4est.p8est_tree_t}(arrp) + i * es
+        sa = unsafe_load(trp.quadrants)
+        qs = unsafe_wrap(Array, Ptr{P4est.p8est_quadrant_t}(sa.array), sa.elem_count)
+        for q in qs
+            push!(cells, Cell{3}((q.x, q.y, q.z), Int32(i + 1), Int8(q.level)))
+        end
+    end
+    return cells
+end
+
+local_cells(F::P4estForest{3}) = _p4_local_cells(F)
+
+function global_first_quadrant(F::P4estForest{3})
+    pw = PointerWrapper(Ptr{P4est.p8est_t}(F.p4))
+    np = Int(pw.mpisize[])
+    return copy(unsafe_wrap(Array, pw.global_first_quadrant, np + 1))
+end
+
+function partition!(F::P4estForest{3}; allow_coarsening::Bool = false)
+    P4est.p8est_partition(Ptr{P4est.p8est_t}(F.p4), Cint(allow_coarsening), C_NULL)
+    return F
+end
+
 const _P4_MARKS_3D = Ref{Set{Tuple{Int,Int,Int32,Int32,Int32}}}()
 const _P4_COARSEN_3D = Ref{Set{Tuple{Int,Int,Int32,Int32,Int32}}}()
 
@@ -467,7 +527,7 @@ function _p4_refine_cb_3d(p, tree, q)
 end
 
 function _p4_coarsen_cb_3d(p, tree, qs)
-    q0 = unsafe_load(unsafe_load(qs))
+    q0 = unsafe_load(qs)
     lv = Int(unsafe_load(q0.level))
     h = Int32(1) << (max_forest_level - lv)
     x = unsafe_load(q0.x); y = unsafe_load(q0.y); z = unsafe_load(q0.z)
@@ -511,7 +571,7 @@ function coarsen!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
     current = Set(_p4_key(c) for c in forest_leaves(F))
     parents = Set{Tuple{Int,Int,Int32,Int32,Int32}}()
     for c in cells
-        haskey(current, _p4_key(c)) || error("JeGeom: coarsen!: not a leaf: $c")
+        (_p4_key(c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
         push!(parents, _p4_key(cell_parent(c)))
     end
     if periodic && F.per !== nothing && F.scheme === :symmetric
@@ -531,10 +591,11 @@ function coarsen!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
     return CellRelation[]
 end
 
-function balance!(F::P4estForest{3}; max_rounds::Integer = 30)
+function balance!(F::P4estForest{3}; max_rounds::Integer = 30, connect::Symbol = :face)
     rounds = 0
+    conn = connect === :full ? P4est.P8EST_CONNECT_FULL : P4est.P8EST_CONNECT_FACE
     while true
-        P4est.p8est_balance(Ptr{P4est.p8est_t}(F.p4), P4est.P8EST_CONNECT_FACE, C_NULL)
+        P4est.p8est_balance(Ptr{P4est.p8est_t}(F.p4), conn, C_NULL)
         marks = F.scheme === :symmetric ? _periodic_level_marks(F) : Cell{3}[]
         isempty(marks) && return rounds
         rounds >= max_rounds &&
@@ -660,7 +721,7 @@ end
 # FaceNeighbor from the reference coordinates of leaf c on face cf to leaf nb
 # on face nf, given the tree-face tangent map (M, bv).
 function _leaf_face_neighbor(c::Cell{D}, cf::Int, nb::Cell{D}, nf::Int,
-                             M, bv, owner::Int32 = Int32(0)) where {D}
+                             M, bv, owner::Int32 = Int32(0), gid::Int64 = Int64(0)) where {D}
     d = cf >> 1; s = cf & 1
     dn = nf >> 1
     ta = _tangent_axes(d, D)
@@ -720,7 +781,7 @@ function _leaf_face_neighbor(c::Cell{D}, cf::Int, nb::Cell{D}, nf::Int,
         hi = Base.setindex(hi, clamp(maximum(ξs2), -1.0, 1.0), ta[2] + 1)
     end
     return FaceNeighbor{D}(nb.tree, Int8(nf), nb.level, perm, lo, hi, scale, shift,
-                           owner, Int64(0))
+                           owner, gid)
 end
 
 function _p4_tree_map_2d(F::P4estForest{2}, c::Cell{2}, f::Int, nf_mesh::Int)
@@ -787,13 +848,15 @@ function _face_table(F::P4estForest{3})
 end
 
 # Ghost quadrant cell: tree index lives in piggy3.which_tree.
+# Ghost quadrant cell and its index in the owner's local quadrant list.
 function _ghost_cell_2d(ghost, g::Int)
     gw = PointerWrapper(ghost)
     gsa = gw.ghosts
     q = Ptr{P4est.p4est_quadrant_t}(pointer(gsa.array) + g * Int(gsa.elem_size[]))
     tree = unsafe_load(q.p.piggy3.which_tree)
+    loc = unsafe_load(q.p.piggy3.local_num)
     return Cell{2}((unsafe_load(q.x), unsafe_load(q.y)), Int32(tree + 1),
-                   Int8(unsafe_load(q.level)))
+                   Int8(unsafe_load(q.level))), Int(loc)
 end
 
 function _ghost_cell_3d(ghost, g::Int)
@@ -801,8 +864,9 @@ function _ghost_cell_3d(ghost, g::Int)
     gsa = gw.ghosts
     q = Ptr{P4est.p8est_quadrant_t}(pointer(gsa.array) + g * Int(gsa.elem_size[]))
     tree = unsafe_load(q.p.piggy3.which_tree)
+    loc = unsafe_load(q.p.piggy3.local_num)
     return Cell{3}((unsafe_load(q.x), unsafe_load(q.y), unsafe_load(q.z)),
-                   Int32(tree + 1), Int8(unsafe_load(q.level)))
+                   Int32(tree + 1), Int8(unsafe_load(q.level))), Int(loc)
 end
 
 function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
@@ -820,6 +884,7 @@ function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
     mq = unsafe_load(mesh)
     lnq = Int(mq.local_num_quadrants)
     myrank = Int32(PointerWrapper(Ptr{P4est.p4est_t}(F.p4)).mpirank[])
+    gfp = global_first_quadrant(F)
     out = Tuple{Cell{2},Int,FaceNeighbor{2},Cell{2}}[]
     for qid = 0:lnq-1
         c = cells[qid+1]
@@ -842,12 +907,14 @@ function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
                 if nid < lnq
                     nbcell = cells[nid+1]
                     owner = myrank
+                    gid = Int64(gfp[Int(myrank) + 1] + nid + 1)
                 else
                     g = nid - lnq
-                    nbcell = _ghost_cell_2d(ghost, g)
+                    nbcell, gloc = _ghost_cell_2d(ghost, g)
                     owner = Int32(unsafe_load(mq.ghost_to_proc, g + 1))
+                    gid = Int64(gfp[Int(owner) + 1] + gloc + 1)
                 end
-                nb = _leaf_face_neighbor(c, f, nbcell, nf, M, bv, owner)
+                nb = _leaf_face_neighbor(c, f, nbcell, nf, M, bv, owner, gid)
                 push!(out, (c, f, nb, nbcell))
             end
         end
@@ -870,6 +937,7 @@ function _face_table_3d(F::P4estForest{3}, mesh::Ptr{P4est.p8est_mesh_t}, ghost)
     mq = unsafe_load(mesh)
     lnq = Int(mq.local_num_quadrants)
     myrank = Int32(PointerWrapper(Ptr{P4est.p8est_t}(F.p4)).mpirank[])
+    gfp = global_first_quadrant(F)
     out = Tuple{Cell{3},Int,FaceNeighbor{3},Cell{3}}[]
     for qid = 0:lnq-1
         c = cells[qid+1]
@@ -892,12 +960,14 @@ function _face_table_3d(F::P4estForest{3}, mesh::Ptr{P4est.p8est_mesh_t}, ghost)
                 if nid < lnq
                     nbcell = cells[nid+1]
                     owner = myrank
+                    gid = Int64(gfp[Int(myrank) + 1] + nid + 1)
                 else
                     g = nid - lnq
-                    nbcell = _ghost_cell_3d(ghost, g)
+                    nbcell, gloc = _ghost_cell_3d(ghost, g)
                     owner = Int32(unsafe_load(mq.ghost_to_proc, g + 1))
+                    gid = Int64(gfp[Int(owner) + 1] + gloc + 1)
                 end
-                nb = _leaf_face_neighbor(c, f, nbcell, nf, M, bv, owner)
+                nb = _leaf_face_neighbor(c, f, nbcell, nf, M, bv, owner, gid)
                 push!(out, (c, f, nb, nbcell))
             end
         end
@@ -1026,6 +1096,8 @@ function _exchange_cells(comm::MPI.Comm, cells, ::Val{D}) where {D}
 end
 
 # Periodic marking closure over all ranks: expand locally, exchange, repeat.
+periodic_closure(F::P4estForest{D}, cells) where {D} = _periodic_leaf_closure(F, cells)
+
 function _periodic_leaf_closure(F::P4estForest{D}, cells) where {D}
     active = _local_periodic_leaf_closure(F, cells)
     MPI.Comm_size(F.comm) == 1 && return active
@@ -1098,3 +1170,63 @@ function _periodic_level_marks(F::P4estForest{D}) where {D}
     end
     return collect(marks)
 end
+
+
+# Forest checkpoint save/load. A distributed save is collective on F.comm and
+# stores no partition, so the file loads on any rank count.
+function save_forest(F::P4estForest{2}, filename::AbstractString)
+    P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    P4est.p4est_save_ext(filename, Ptr{P4est.p4est_t}(F.p4), Cint(0), Cint(0))
+    return nothing
+end
+
+function save_forest(F::P4estForest{3}, filename::AbstractString)
+    P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    P4est.p8est_save_ext(filename, Ptr{P4est.p8est_t}(F.p4), Cint(0), Cint(0))
+    return nothing
+end
+
+function load_forest(md::MeshData{2,Dp,Quad4,TF}, filename::AbstractString;
+                     per::Union{Nothing,Periodicity} = md.periodicity,
+                     scheme::Symbol = :symmetric,
+                     comm::MPI.Comm = MPI.COMM_SELF) where {Dp,TF}
+    P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    scheme in (:symmetric, :ncf) ||
+        error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
+    conn_ref = Ref{Ptr{P4est.p4est_connectivity_t}}(C_NULL)
+    p4 = if MPI.Comm_size(comm) == 1
+        P4est.p4est_load(filename, comm, Csize_t(0), Cint(0), C_NULL, conn_ref)
+    else
+        P4est.p4est_load_ext(filename, comm, Csize_t(0), Cint(0),
+                             Cint(1), Cint(1), C_NULL, conn_ref)
+    end
+    p4 == C_NULL && error("JeGeom: load_forest: failed to load $filename")
+    F = P4estForest{2,Dp,Quad4,TF}(Ptr{Cvoid}(p4), Ptr{Cvoid}(conn_ref[]),
+                                   md, per, comm, scheme)
+    finalizer(_finalize_p4est!, F)
+    return F
+end
+
+function load_forest(md::MeshData{3,Dp,Hex8,TF}, filename::AbstractString;
+                     per::Union{Nothing,Periodicity} = md.periodicity,
+                     scheme::Symbol = :symmetric,
+                     comm::MPI.Comm = MPI.COMM_SELF) where {Dp,TF}
+    P4est.init(C_NULL, P4est.SC_LP_ERROR)
+    scheme in (:symmetric, :ncf) ||
+        error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
+    conn_ref = Ref{Ptr{P4est.p8est_connectivity_t}}(C_NULL)
+    p8 = if MPI.Comm_size(comm) == 1
+        P4est.p8est_load(filename, comm, Csize_t(0), Cint(0), C_NULL, conn_ref)
+    else
+        P4est.p8est_load_ext(filename, comm, Csize_t(0), Cint(0),
+                             Cint(1), Cint(1), C_NULL, conn_ref)
+    end
+    p8 == C_NULL && error("JeGeom: load_forest: failed to load $filename")
+    F = P4estForest{3,Dp,Hex8,TF}(Ptr{Cvoid}(p8), Ptr{Cvoid}(conn_ref[]),
+                                  md, per, comm, scheme)
+    finalizer(_finalize_p4est!, F)
+    return F
+end
+
+# All (cell, face, FaceNeighbor, neighbor cell) entries of a forest.
+face_table(F::P4estForest) = _face_table(F)

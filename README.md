@@ -20,7 +20,7 @@ adaptive refinement. No physics or time integration.
 | `amr/Backend.jl` — `AbstractForest{D}`, `Cell`, `Connectivity`, `FaceNeighbor` | interface frozen |
 | `amr/P4estForest.jl` — p4est 2D/3D backend: connectivity, adapt/coarsen/balance, face neighbours, ghost, periodic closure | done |
 | `partition/lnodes.jl` — parallel Lobatto-node global numbering (p4est lnodes) | done |
-| `partition/partition_forest.jl` — periodic-aware Morton partition (serial backend) | done |
+| `partition/partition_forest.jl` — periodic-aware weighted Morton partition (`QuadForest` + `P4estForest`) | done |
 | regression against reference fingerprints | done |
 | triangle/tet high-order | linear only (SEM high order is tensor-product Q/H) |
 | ghost data exchange in CG, Jexpresso integration | next |

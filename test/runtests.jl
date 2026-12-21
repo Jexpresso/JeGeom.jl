@@ -30,6 +30,7 @@ include("test_periodic3d.jl")
 include("test_p4est.jl")
 include("test_lnodes.jl")
 include("test_ncf.jl")
+include("test_partition_forest.jl")
 if isdir(joinpath(@__DIR__, "data"))
     include("test_golden.jl")
 else

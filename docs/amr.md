@@ -64,12 +64,16 @@
 `test/test_forest.jl`：均匀加密、自适应/NCF 映射、2:1 balance、周期 refine/coarsen
 对称性、重启、球壳投影、加密后高阶 + 周期 DOF 图。
 
-## 6. 分区
+## 6. 分区 / load balancing
 
-`partition_forest(F, np; periodic_aware=true)`：叶子按 Morton 连续分块；
-周期感知模式下先用 union-find 把周期伙伴并成组，再整组分配，保证周期弧
+`partition_forest(F, np; periodic_aware=true, weights=nothing)`：叶子按 Morton
+连续分块，`weights` 可以是 `nothing`、按 `forest_leaves(F)` 排的向量或
+`cell -> weight` 函数（按权重而非叶子数均衡负载）。周期感知模式下先用
+union-find（`leaf_components`）把周期伙伴并成组，再整组分配，保证周期弧
 不跨 rank（周期 halo 为空）。`Partition.cell_to_rank` 以 `forest_leaves(F)`
-为下标。球壳网格用 (lon, lat) 做 Morton 键。
+为下标。球壳网格用 (lon, lat) 做 Morton 键。`QuadForest` 与 `P4estForest`
+（2D/3D，后者针对串行/复制森林）都支持；`P4estForest` 的周期组由周期树面
+与 p4est face table 得到。
 
 ## 7. p4est 后端（`P4estForest`）
 
@@ -118,8 +122,11 @@ face-neighbour 表（`_face_table`）：
   （p8est 只允许立方体旋转，不允许镜像），编码 `tree_to_face = nface + 6*o`，
   两侧用同一个 `o`。
 - `forest_leaves` / `nleaves` / `refine!` / `coarsen!` / `balance!` / `forest_mesh`
-  （三线性插值、按坐标合并顶点、继承面 tag）均已实现；3D 周期方案 A 闭包暂未
-  实现（需要 face-neighbor 查询），传 `periodic=true` 且有周期时会报错。
+  （三线性插值、按坐标合并顶点、继承面 tag）均已实现；3D 周期方案 A 闭包由
+  face-neighbor 查询完成，`periodic=true` 时保持周期面共形。
+- 森林 checkpoint：`save_forest(F, filename)` / `load_forest(md, filename;
+  per, scheme)`；周期/NCF 配置由 `per`、`scheme` 恢复，`face_kind`/`face_neighbors`
+  与保存前一致。
 
 ## 8. NCF 工具
 

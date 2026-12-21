@@ -123,11 +123,18 @@ IPc/IPp/mortar 组装成全局约束算符；AMR restart 保存周期+NCF 元数
 
 可选 `:periodic_aware` 模式：
 
-1. 先对基本域（不含镜像）做 Morton 划分；
-2. 把周期伙伴单元指定给同一个 rank；
+1. 先对基本域（不含镜像）做 Morton 划分（`partition_forest`，支持权重）；
+2. 把周期伙伴单元指定给同一个 rank（`leaf_components` union-find；周期 NCF
+   面两侧不同层时也整组分配）；
 3. 这样所有周期对都变成 rank 本地，周期方向完全不进 MPI halo。
 
+`QuadForest` 与 `P4estForest`（2D/3D，串行/复制森林）都实现了
+`partition_forest(F, np; periodic_aware, weights)` 和 `leaf_components(F)`。
 这是真正降低 MPI 成本的手段。代价只是边界那一薄层单元的负载略不均。
+
+周期 NCF 森林的 checkpoint 通过 `load_forest(md, file; per, scheme)` 恢复
+周期元数据；`periodic_closure(F::P4estForest, cells)` 提供与 `QuadForest`
+相同的方案 A 闭包接口。
 
 ## 6. 边界情况清单
 
@@ -166,4 +173,4 @@ IPc/IPp/mortar 组装成全局约束算符；AMR restart 保存周期+NCF 元数
 4. ✅ AMR 方案 A（周期感知标记）+ 森林 connectivity 的周期 glue（2D 森林）；
 5. ✅ 3D 面 D4 配对（Hex8 边界配对 + 顶点/边/面节点的 DOF 图）；
 6. ✅ 可选：`:periodic_aware` 分区（`partition_forest`）；
-7. ✅ 方案 B（周期 NCF）的网格/接口部分：`:ncf` 模式、`face_neighbors` 跨周期 NCF 面、`face_kind`、`face_interpolation_weights`；CG 约束组装在 Jexpresso 侧。
+7. ✅ 方案 B（周期 NCF）的网格/接口部分：`:ncf` 模式、`face_neighbors` 跨周期 NCF 面、`face_kind`、`face_interpolation_weights`；周期 NCF 森林的 save/load、周期感知加权分区和 `periodic_closure` 已完成；CG 约束组装在 Jexpresso 侧。
