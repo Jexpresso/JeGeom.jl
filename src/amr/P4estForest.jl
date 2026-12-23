@@ -12,6 +12,19 @@ import P4est
 export P4estForest, destroy!, save_forest, load_forest, face_table
 export local_cells, partition!, global_first_quadrant
 
+struct _RootOrder
+    tree_to_cell::Vector{Int32}
+    cell_to_tree::Vector{Int32}
+    _RootOrder(ids::Vector{Int32}) = new(ids, invperm(ids))
+end
+
+"""
+    P4estForest(md, ctx; per=md.periodicity, level=0, scheme=:symmetric, tree_order=:morton)
+
+Order root trees by their physical centroids, or use `tree_order=:input` for
+file order. `Cell.tree` always indexes the original coarse mesh. Local storage
+and global quadrant offsets follow the chosen tree order.
+"""
 mutable struct P4estForest{D,Dp,CT,TF} <: AbstractForest{D}
     p4::Ptr{Cvoid}
     conn::Ptr{Cvoid}
@@ -19,6 +32,68 @@ mutable struct P4estForest{D,Dp,CT,TF} <: AbstractForest{D}
     per::Union{Nothing,Periodicity}
     comm::MPI.Comm
     scheme::Symbol   # :symmetric (periodic faces stay conforming) or :ncf
+    roots::_RootOrder
+end
+
+function _root_order(m::Mesh{D,Dp}, order::Symbol) where {D,Dp}
+    n = ncell(m)
+    order === :input && return _RootOrder(Int32.(1:n))
+    order === :morton || throw(ArgumentError("unknown tree_order $order (:morton or :input)"))
+    # Same bounding cube and 21-bit quantization as Jexpresso's level-zero partition.
+    centers = zeros(Float64, 3, n)
+    for i in 1:n
+        ids = m.cells[i]
+        for ip in ids, d in 1:Dp
+            centers[d,i] += m.coords[d,ip]
+        end
+        @views centers[:,i] ./= length(ids)
+    end
+    lo = ntuple(d -> minimum(view(centers, d, :)), 3)
+    extent = maximum(d -> maximum(view(centers, d, :)) - lo[d], 1:3)
+    limit = (1 << 21) - 1
+    scale = extent > 0 ? limit / extent : 0.0
+    keys = Vector{UInt64}(undef, n)
+    for i in 1:n
+        xyz = ntuple(d -> UInt64(clamp(floor(Int, (centers[d,i]-lo[d])*scale), 0, limit)), 3)
+        keys[i] = _morton3(xyz...)
+    end
+    # Equal keys retain the original coarse cell order.
+    return _RootOrder(Int32.(sortperm(keys; alg = Base.Sort.MergeSort)))
+end
+
+# p4est saves connectivity attributes even when no quadrant data is saved.
+const _ROOT_ATTR_V1 = Int32(0x4a470001)
+
+function _store_roots!(conn, roots, set_attr!)
+    ids = roots.tree_to_cell
+    issorted(ids) && return
+    set_attr!(conn, 2 * sizeof(Int32))
+    ptr = reinterpret(Ptr{Int32}, unsafe_load(conn).tree_to_attr)
+    attrs = unsafe_wrap(Array, ptr, (2, length(ids)))
+    attrs[1,:] .= _ROOT_ATTR_V1
+    attrs[2,:] .= ids
+end
+
+function _load_roots(conn, md, per, slots)
+    cc = unsafe_load(conn)
+    n = ncell(md.mesh)
+    cc.num_trees == n || error("JeGeom: checkpoint root count differs from coarse mesh")
+    if cc.tree_attr_bytes == 0
+        roots = _root_order(md.mesh, :input)  # legacy forests
+    else
+        cc.tree_attr_bytes == 2 * sizeof(Int32) || error("JeGeom: unknown root attribute size")
+        ptr = reinterpret(Ptr{Int32}, cc.tree_to_attr)
+        attrs = unsafe_wrap(Array, ptr, (2, n))
+        all(==(_ROOT_ATTR_V1), view(attrs, 1, :)) || error("JeGeom: unknown root attribute version")
+        roots = _RootOrder(attrs[2,:])
+    end
+    qid, _, _ = _quotient_vertices(md, per)
+    vertices = unsafe_wrap(Array, cc.tree_to_vertex, (length(slots), n))
+    for (tree, id) in enumerate(roots.tree_to_cell), k in eachindex(slots)
+        vertices[k,tree] == qid[md.mesh.cells[id][slots[k]]] - 1 ||
+            error("JeGeom: checkpoint tree $tree does not match coarse cell $id")
+    end
+    return roots
 end
 
 #---------------------------------------------------------------------------------
@@ -165,8 +240,10 @@ function _p4_face_glue_3d(md::MeshData{3,Dp,Hex8,TF},
     return glue
 end
 
+const _P4_TO_OUR_SLOT = (1, 2, 4, 3)
+
 function _p4est_connectivity_2d(md::MeshData{2,Dp,Quad4,TF},
-                                per::Union{Nothing,Periodicity}) where {Dp,TF}
+                                per::Union{Nothing,Periodicity}, roots::_RootOrder) where {Dp,TF}
     m = md.mesh
     nt = ncell(m)
     qid, nq, rep = _quotient_vertices(md, per)
@@ -181,12 +258,11 @@ function _p4est_connectivity_2d(md::MeshData{2,Dp,Quad4,TF},
         Dp >= 3 && (V[3, qi] = m.coords[3, ip])
     end
     # p4est 2D corner order is x + 2y, our Quad4 order is cyclic
-    slots = (1, 2, 4, 3)
     TTV = unsafe_wrap(Array, pw.tree_to_vertex, (4, nt))
-    for iel = 1:nt, k = 1:4
-        TTV[k, iel] = qid[m.cells[iel][slots[k]]] - 1
+    for (tree, id) in enumerate(roots.tree_to_cell), k = 1:4
+        TTV[k, tree] = qid[m.cells[id][_P4_TO_OUR_SLOT[k]]] - 1
     end
-    # p4est 2.x encodes a boundary face as a self-reference (tree, face)
+    # Boundary faces initially reference themselves.
     TTT = unsafe_wrap(Array, pw.tree_to_tree, (4, nt))
     TTF = unsafe_wrap(Array, pw.tree_to_face, (4, nt))
     for iel = 1:nt, f = 1:4
@@ -201,26 +277,29 @@ function _p4est_connectivity_2d(md::MeshData{2,Dp,Quad4,TF},
     pw = PointerWrapper(conn)
     TTT = unsafe_wrap(Array, pw.tree_to_tree, (4, nt))
     TTF = unsafe_wrap(Array, pw.tree_to_face, (4, nt))
-    for iel = 1:nt, f = 1:4
-        n, nf, o = glue[4*(iel-1)+f]
-        TTT[f, iel] = n
-        TTF[f, iel] = Int(nf) + 4 * Int(o)
+    for (tree, id) in enumerate(roots.tree_to_cell), f = 1:4
+        n, nf, o = glue[4*(id-1)+f]
+        TTT[f, tree] = roots.cell_to_tree[n + 1] - 1
+        TTF[f, tree] = Int(nf) + 4 * Int(o)
     end
+    _store_roots!(conn, roots, P4est.p4est_connectivity_set_attr)
     return conn
 end
 
 function P4estForest(md::MeshData{2,Dp,Quad4,TF}, ctx::Context;
                      per::Union{Nothing,Periodicity} = md.periodicity,
-                     level::Integer = 0, scheme::Symbol = :symmetric) where {Dp,TF}
+                     level::Integer = 0, scheme::Symbol = :symmetric,
+                     tree_order::Symbol = :morton) where {Dp,TF}
     P4est.init(C_NULL, P4est.SC_LP_ERROR)
     scheme in (:symmetric, :ncf) ||
         error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
-    conn = _p4est_connectivity_2d(md, per)
+    roots = _root_order(md.mesh, tree_order)
+    conn = _p4est_connectivity_2d(md, per, roots)
     p4est_connectivity_is_valid(conn) == 1 ||
         error("JeGeom: p4est connectivity is not valid.")
     p4 = p4est_new_ext(comm(ctx), conn, 0, level, true, 0, C_NULL, C_NULL)
     F = P4estForest{2,Dp,Quad4,TF}(Ptr{Cvoid}(p4), Ptr{Cvoid}(conn), md, per,
-                                   comm(ctx), scheme)
+                                   comm(ctx), scheme, roots)
     finalizer(_finalize_p4est!, F)
     return F
 end
@@ -237,7 +316,7 @@ end
 destroy!(F::P4estForest) = _finalize_p4est!(F)
 
 function _p8est_connectivity_3d(md::MeshData{3,Dp,Hex8,TF},
-                                per::Union{Nothing,Periodicity}) where {Dp,TF}
+                                per::Union{Nothing,Periodicity}, roots::_RootOrder) where {Dp,TF}
     m = md.mesh
     nt = ncell(m)
     qid, nq, rep = _quotient_vertices(md, per)
@@ -248,9 +327,10 @@ function _p8est_connectivity_3d(md::MeshData{3,Dp,Hex8,TF},
         V[d, qi] = m.coords[d, rep[qi]]
     end
     TTV = unsafe_wrap(Array, pw.tree_to_vertex, (8, nt))
-    for iel = 1:nt, cp = 1:8
-        TTV[cp, iel] = qid[m.cells[iel][_P8_TO_OUR_SLOT[cp]]] - 1
+    for (tree, id) in enumerate(roots.tree_to_cell), k = 1:8
+        TTV[k, tree] = qid[m.cells[id][_P8_TO_OUR_SLOT[k]]] - 1
     end
+    # Boundary faces initially reference themselves.
     TTT = unsafe_wrap(Array, pw.tree_to_tree, (6, nt))
     TTF = unsafe_wrap(Array, pw.tree_to_face, (6, nt))
     for iel = 1:nt, f = 1:6
@@ -264,11 +344,12 @@ function _p8est_connectivity_3d(md::MeshData{3,Dp,Hex8,TF},
     pw = PointerWrapper(conn)
     TTT = unsafe_wrap(Array, pw.tree_to_tree, (6, nt))
     TTF = unsafe_wrap(Array, pw.tree_to_face, (6, nt))
-    for iel = 1:nt, f = 1:6
-        n, nf, o = glue[6*(iel-1)+f]
-        TTT[f, iel] = n
-        TTF[f, iel] = Int(nf) + 6 * Int(o)
+    for (tree, id) in enumerate(roots.tree_to_cell), f = 1:6
+        n, nf, o = glue[6*(id-1)+f]
+        TTT[f, tree] = roots.cell_to_tree[n + 1] - 1
+        TTF[f, tree] = Int(nf) + 6 * Int(o)
     end
+    _store_roots!(conn, roots, P4est.p8est_connectivity_set_attr)
     return conn
 end
 
@@ -280,20 +361,7 @@ function _p4est_tree_array(pw)
     return pointer(t.array), Int(t.elem_count[]), Int(t.elem_size[])
 end
 
-function forest_leaves(F::P4estForest{2})
-    pw = PointerWrapper(Ptr{P4est.p4est_t}(F.p4))
-    arrp, nt, es = _p4est_tree_array(pw)
-    out = Cell{2}[]
-    for i = 0:nt-1
-        sa = unsafe_load((Ptr{P4est.p4est_tree_t}(arrp) + i * es).quadrants)
-        qs = unsafe_wrap(Array, Ptr{P4est.p4est_quadrant_t}(sa.array), sa.elem_count)
-        for q in qs
-            push!(out, Cell{2}((q.x, q.y), Int32(i + 1), Int8(q.level)))
-        end
-    end
-    sort!(out; by = cell_key)
-    return out
-end
+forest_leaves(F::P4estForest) = sort!(_p4_local_cells(F); by = cell_key)
 
 nleaves(F::P4estForest) = Int(PointerWrapper(Ptr{P4est.p4est_t}(F.p4)).local_num_quadrants[])
 
@@ -308,7 +376,7 @@ function _p4_local_cells(F::P4estForest{2})
         sa = unsafe_load(trp.quadrants)
         qs = unsafe_wrap(Array, Ptr{P4est.p4est_quadrant_t}(sa.array), sa.elem_count)
         for q in qs
-            push!(cells, Cell{2}((q.x, q.y), Int32(i + 1), Int8(q.level)))
+            push!(cells, Cell{2}((q.x, q.y), F.roots.tree_to_cell[i + 1], Int8(q.level)))
         end
     end
     return cells
@@ -350,7 +418,7 @@ function _p4_coarsen_cb_2d(p, tree, qs)
 end
 
 # p4est tree indices are 0-based, our cells 1-based.
-_p4_key(c::Cell{2}) = (Int(c.tree) - 1, Int(c.level), c.x[1], c.x[2])
+_p4_key(F, c::Cell{2}) = (Int(F.roots.cell_to_tree[c.tree]) - 1, Int(c.level), c.x[1], c.x[2])
 
 """
     refine!(F::P4estForest, cells; periodic = true) -> Vector{CellRelation}
@@ -361,14 +429,14 @@ conforming.
 """
 function refine!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
                  periodic::Bool = true)
-    current = Set(_p4_key(c) for c in forest_leaves(F))
-    targets = Set(_p4_key(c) for c in cells)
+    current = Set(_p4_key(F, c) for c in forest_leaves(F))
+    targets = Set(_p4_key(F, c) for c in cells)
     for k in targets
         k in current || error("JeGeom: refine!: not a leaf: $k")
     end
     if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _periodic_leaf_closure(F, Set(cells))
-        targets = Set(_p4_key(c) for c in expanded if _p4_key(c) in current)
+        targets = Set(_p4_key(F, c) for c in expanded if _p4_key(F, c) in current)
     end
     _P4_MARKS_2D[] = targets
     try
@@ -390,17 +458,17 @@ end
 
 function coarsen!(F::P4estForest{2}, cells::AbstractVector{Cell{2}};
                   periodic::Bool = true)
-    current = Set(_p4_key(c) for c in forest_leaves(F))
+    current = Set(_p4_key(F, c) for c in forest_leaves(F))
     parents = Set{Tuple{Int,Int,Int32,Int32}}()
     for c in cells
-        (_p4_key(c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
+        (_p4_key(F, c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
         p = cell_parent(c)
-        push!(parents, _p4_key(p))
+        push!(parents, _p4_key(F, p))
     end
     if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _coarsen_leaf_closure_p4(F, Set(cells))
-        parents = Set(_p4_key(cell_parent(c)) for c in expanded
-                      if c.level > 0 && _p4_key(c) in current)
+        parents = Set(_p4_key(F, cell_parent(c)) for c in expanded
+                      if c.level > 0 && _p4_key(F, c) in current)
     end
     _P4_COARSEN_2D[] = parents
     try
@@ -448,16 +516,18 @@ const _P8_TO_OUR_SLOT = (1, 2, 4, 3, 5, 6, 8, 7)
 
 function P4estForest(md::MeshData{3,Dp,Hex8,TF}, ctx::Context;
                      per::Union{Nothing,Periodicity} = md.periodicity,
-                     level::Integer = 0, scheme::Symbol = :symmetric) where {Dp,TF}
+                     level::Integer = 0, scheme::Symbol = :symmetric,
+                     tree_order::Symbol = :morton) where {Dp,TF}
     P4est.init(C_NULL, P4est.SC_LP_ERROR)
     scheme in (:symmetric, :ncf) ||
         error("JeGeom: unknown periodic scheme $scheme (:symmetric or :ncf).")
-    conn = _p8est_connectivity_3d(md, per)
+    roots = _root_order(md.mesh, tree_order)
+    conn = _p8est_connectivity_3d(md, per, roots)
     P4est.p8est_connectivity_is_valid(conn) == 1 ||
         error("JeGeom: p8est connectivity is not valid.")
     p8 = P4est.p8est_new_ext(comm(ctx), conn, 0, level, true, 0, C_NULL, C_NULL)
     F = P4estForest{3,Dp,Hex8,TF}(Ptr{Cvoid}(p8), Ptr{Cvoid}(conn), md, per,
-                                  comm(ctx), scheme)
+                                  comm(ctx), scheme, roots)
     finalizer(_finalize_p4est!, F)
     return F
 end
@@ -469,21 +539,6 @@ function _finalize_p4est!(F::P4estForest{3})
     F.p4 = C_NULL
     F.conn = C_NULL
     return nothing
-end
-
-function forest_leaves(F::P4estForest{3})
-    pw = PointerWrapper(Ptr{P4est.p8est_t}(F.p4))
-    arrp, nt, es = _p4est_tree_array(pw)
-    out = Cell{3}[]
-    for i = 0:nt-1
-        sa = unsafe_load((Ptr{P4est.p8est_tree_t}(arrp) + i * es).quadrants)
-        qs = unsafe_wrap(Array, Ptr{P4est.p8est_quadrant_t}(sa.array), sa.elem_count)
-        for q in qs
-            push!(out, Cell{3}((q.x, q.y, q.z), Int32(i + 1), Int8(q.level)))
-        end
-    end
-    sort!(out; by = cell_key)
-    return out
 end
 
 nleaves(F::P4estForest{3}) =
@@ -498,7 +553,7 @@ function _p4_local_cells(F::P4estForest{3})
         sa = unsafe_load(trp.quadrants)
         qs = unsafe_wrap(Array, Ptr{P4est.p8est_quadrant_t}(sa.array), sa.elem_count)
         for q in qs
-            push!(cells, Cell{3}((q.x, q.y, q.z), Int32(i + 1), Int8(q.level)))
+            push!(cells, Cell{3}((q.x, q.y, q.z), F.roots.tree_to_cell[i + 1], Int8(q.level)))
         end
     end
     return cells
@@ -535,18 +590,18 @@ function _p4_coarsen_cb_3d(p, tree, qs)
     return Cint(key in _P4_COARSEN_3D[] ? 1 : 0)
 end
 
-_p4_key(c::Cell{3}) = (Int(c.tree) - 1, Int(c.level), c.x[1], c.x[2], c.x[3])
+_p4_key(F, c::Cell{3}) = (Int(F.roots.cell_to_tree[c.tree]) - 1, Int(c.level), c.x[1], c.x[2], c.x[3])
 
 function refine!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
                  periodic::Bool = true)
-    current = Set(_p4_key(c) for c in forest_leaves(F))
-    targets = Set(_p4_key(c) for c in cells)
+    current = Set(_p4_key(F, c) for c in forest_leaves(F))
+    targets = Set(_p4_key(F, c) for c in cells)
     for k in targets
         k in current || error("JeGeom: refine!: not a leaf: $k")
     end
     if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _periodic_leaf_closure(F, Set(cells))
-        targets = Set(_p4_key(c) for c in expanded if _p4_key(c) in current)
+        targets = Set(_p4_key(F, c) for c in expanded if _p4_key(F, c) in current)
     end
     _P4_MARKS_3D[] = targets
     try
@@ -568,16 +623,16 @@ end
 
 function coarsen!(F::P4estForest{3}, cells::AbstractVector{Cell{3}};
                   periodic::Bool = true)
-    current = Set(_p4_key(c) for c in forest_leaves(F))
+    current = Set(_p4_key(F, c) for c in forest_leaves(F))
     parents = Set{Tuple{Int,Int,Int32,Int32,Int32}}()
     for c in cells
-        (_p4_key(c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
-        push!(parents, _p4_key(cell_parent(c)))
+        (_p4_key(F, c) in current) || error("JeGeom: coarsen!: not a leaf: $c")
+        push!(parents, _p4_key(F, cell_parent(c)))
     end
     if periodic && F.per !== nothing && F.scheme === :symmetric
         expanded = _coarsen_leaf_closure_p4(F, Set(cells))
-        parents = Set(_p4_key(cell_parent(c)) for c in expanded
-                      if c.level > 0 && _p4_key(c) in current)
+        parents = Set(_p4_key(F, cell_parent(c)) for c in expanded
+                      if c.level > 0 && _p4_key(F, c) in current)
     end
     _P4_COARSEN_3D[] = parents
     try
@@ -795,8 +850,8 @@ function _p4_tree_map_2d(F::P4estForest{2}, c::Cell{2}, f::Int, nf_mesh::Int)
     cw = PointerWrapper(Ptr{P4est.p4est_connectivity_t}(F.conn))
     nt = Int(cw.num_trees[])
     TTF = unsafe_wrap(Array, cw.tree_to_face, (4, nt))
-    treeA = Int(c.tree) - 1
-    code = Int(TTF[f+1, treeA+1])
+    treeA = F.roots.cell_to_tree[c.tree]
+    code = Int(TTF[f+1, treeA])
     nf_tree = code % 4
     o = code ÷ 4
     nf_mesh == nf_tree || error("JeGeom: neighbor face mismatch ($nf_mesh vs $nf_tree).")
@@ -814,8 +869,8 @@ function _p8_tree_map_3d(F::P4estForest{3}, c::Cell{3}, f::Int, nf_mesh::Int)
     cw = PointerWrapper(Ptr{P4est.p8est_connectivity_t}(F.conn))
     nt = Int(cw.num_trees[])
     TTF = unsafe_wrap(Array, cw.tree_to_face, (6, nt))
-    treeA = Int(c.tree) - 1
-    code = Int(TTF[f+1, treeA+1])
+    treeA = F.roots.cell_to_tree[c.tree]
+    code = Int(TTF[f+1, treeA])
     nf_tree = code % 6
     o = code ÷ 6
     nf_mesh == nf_tree || error("JeGeom: neighbor face mismatch ($nf_mesh vs $nf_tree).")
@@ -849,38 +904,28 @@ end
 
 # Ghost quadrant cell: tree index lives in piggy3.which_tree.
 # Ghost quadrant cell and its index in the owner's local quadrant list.
-function _ghost_cell_2d(ghost, g::Int)
+function _ghost_cell_2d(F, ghost, g::Int)
     gw = PointerWrapper(ghost)
     gsa = gw.ghosts
     q = Ptr{P4est.p4est_quadrant_t}(pointer(gsa.array) + g * Int(gsa.elem_size[]))
     tree = unsafe_load(q.p.piggy3.which_tree)
     loc = unsafe_load(q.p.piggy3.local_num)
-    return Cell{2}((unsafe_load(q.x), unsafe_load(q.y)), Int32(tree + 1),
+    return Cell{2}((unsafe_load(q.x), unsafe_load(q.y)), F.roots.tree_to_cell[tree + 1],
                    Int8(unsafe_load(q.level))), Int(loc)
 end
 
-function _ghost_cell_3d(ghost, g::Int)
+function _ghost_cell_3d(F, ghost, g::Int)
     gw = PointerWrapper(ghost)
     gsa = gw.ghosts
     q = Ptr{P4est.p8est_quadrant_t}(pointer(gsa.array) + g * Int(gsa.elem_size[]))
     tree = unsafe_load(q.p.piggy3.which_tree)
     loc = unsafe_load(q.p.piggy3.local_num)
     return Cell{3}((unsafe_load(q.x), unsafe_load(q.y), unsafe_load(q.z)),
-                   Int32(tree + 1), Int8(unsafe_load(q.level))), Int(loc)
+                   F.roots.tree_to_cell[tree + 1], Int8(unsafe_load(q.level))), Int(loc)
 end
 
 function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
-    pw = PointerWrapper(Ptr{P4est.p4est_t}(F.p4))
-    arrp, nt, es = _p4est_tree_array(pw)
-    cells = Cell{2}[]
-    for i = 0:nt-1
-        trp = Ptr{P4est.p4est_tree_t}(arrp) + i * es
-        sa = unsafe_load(trp.quadrants)
-        qs = unsafe_wrap(Array, Ptr{P4est.p4est_quadrant_t}(sa.array), sa.elem_count)
-        for q in qs
-            push!(cells, Cell{2}((q.x, q.y), Int32(i + 1), Int8(q.level)))
-        end
-    end
+    cells = _p4_local_cells(F)
     mq = unsafe_load(mesh)
     lnq = Int(mq.local_num_quadrants)
     myrank = Int32(PointerWrapper(Ptr{P4est.p4est_t}(F.p4)).mpirank[])
@@ -910,7 +955,7 @@ function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
                     gid = Int64(gfp[Int(myrank) + 1] + nid + 1)
                 else
                     g = nid - lnq
-                    nbcell, gloc = _ghost_cell_2d(ghost, g)
+                    nbcell, gloc = _ghost_cell_2d(F, ghost, g)
                     owner = Int32(unsafe_load(mq.ghost_to_proc, g + 1))
                     gid = Int64(gfp[Int(owner) + 1] + gloc + 1)
                 end
@@ -923,17 +968,7 @@ function _face_table_2d(F::P4estForest{2}, mesh::Ptr{P4est.p4est_mesh_t}, ghost)
 end
 
 function _face_table_3d(F::P4estForest{3}, mesh::Ptr{P4est.p8est_mesh_t}, ghost)
-    pw = PointerWrapper(Ptr{P4est.p8est_t}(F.p4))
-    arrp, nt, es = _p4est_tree_array(pw)
-    cells = Cell{3}[]
-    for i = 0:nt-1
-        trp = Ptr{P4est.p8est_tree_t}(arrp) + i * es
-        sa = unsafe_load(trp.quadrants)
-        qs = unsafe_wrap(Array, Ptr{P4est.p8est_quadrant_t}(sa.array), sa.elem_count)
-        for q in qs
-            push!(cells, Cell{3}((q.x, q.y, q.z), Int32(i + 1), Int8(q.level)))
-        end
-    end
+    cells = _p4_local_cells(F)
     mq = unsafe_load(mesh)
     lnq = Int(mq.local_num_quadrants)
     myrank = Int32(PointerWrapper(Ptr{P4est.p8est_t}(F.p4)).mpirank[])
@@ -963,7 +998,7 @@ function _face_table_3d(F::P4estForest{3}, mesh::Ptr{P4est.p8est_mesh_t}, ghost)
                     gid = Int64(gfp[Int(myrank) + 1] + nid + 1)
                 else
                     g = nid - lnq
-                    nbcell, gloc = _ghost_cell_3d(ghost, g)
+                    nbcell, gloc = _ghost_cell_3d(F, ghost, g)
                     owner = Int32(unsafe_load(mq.ghost_to_proc, g + 1))
                     gid = Int64(gfp[Int(owner) + 1] + gloc + 1)
                 end
@@ -1201,8 +1236,15 @@ function load_forest(md::MeshData{2,Dp,Quad4,TF}, filename::AbstractString;
                              Cint(1), Cint(1), C_NULL, conn_ref)
     end
     p4 == C_NULL && error("JeGeom: load_forest: failed to load $filename")
+    roots = try
+        _load_roots(conn_ref[], md, per, _P4_TO_OUR_SLOT)
+    catch
+        p4est_destroy(p4)
+        p4est_connectivity_destroy(conn_ref[])
+        rethrow()
+    end
     F = P4estForest{2,Dp,Quad4,TF}(Ptr{Cvoid}(p4), Ptr{Cvoid}(conn_ref[]),
-                                   md, per, comm, scheme)
+                                   md, per, comm, scheme, roots)
     finalizer(_finalize_p4est!, F)
     return F
 end
@@ -1222,8 +1264,15 @@ function load_forest(md::MeshData{3,Dp,Hex8,TF}, filename::AbstractString;
                              Cint(1), Cint(1), C_NULL, conn_ref)
     end
     p8 == C_NULL && error("JeGeom: load_forest: failed to load $filename")
+    roots = try
+        _load_roots(conn_ref[], md, per, _P8_TO_OUR_SLOT)
+    catch
+        P4est.p8est_destroy(p8)
+        P4est.p8est_connectivity_destroy(conn_ref[])
+        rethrow()
+    end
     F = P4estForest{3,Dp,Hex8,TF}(Ptr{Cvoid}(p8), Ptr{Cvoid}(conn_ref[]),
-                                  md, per, comm, scheme)
+                                  md, per, comm, scheme, roots)
     finalizer(_finalize_p4est!, F)
     return F
 end

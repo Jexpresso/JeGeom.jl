@@ -5,6 +5,60 @@ function _p4_key_set(F)
     return Set((c.tree, Int(c.level), c.x) for c in JeGeom.forest_leaves(F))
 end
 
+@testset "Root Morton order uses the embedding and breaks ties by input ID" begin
+    xyz = [0.0 1 1 0 0 1 1 0
+           0.0 0 1 1 0 0 1 1
+           1.0 1 1 1 0 0 0 0]
+    cells = JeGeom.ConnTable([[1,2,3,4], [5,6,7,8], [1,2,3,4]])
+    m = JeGeom.Mesh(xyz, cells, JeGeom.Quad4(), JeGeom.FaceLabeling([8,8,3]))
+    @test JeGeom._root_order(m, :morton).tree_to_cell == [2,1,3]
+    @test JeGeom._root_order(m, :input).tree_to_cell == [1,2,3]
+    @test_throws ArgumentError JeGeom._root_order(m, :unknown)
+    @test_throws ArgumentError JeGeom._RootOrder(Int32[1,1,3])
+end
+
+@testset "Original cell IDs through partition and restart" begin
+    comm = JeGeom.comm(CTX)
+    for md in (first(_forest_fixture()), JeGeom.read_gmsh(CTX, HEX3D_MSH))
+        n = JeGeom.ncell(md.mesh)
+        serial = JeGeom.Context(MPI.COMM_SELF, 0, 1)
+        ref = JeGeom.P4estForest(md, serial; tree_order = :input, scheme = :ncf)
+        original = JeGeom.local_cells(ref)
+        @test [c.tree for c in original] == 1:n
+        target = original[div(n, 2)]
+        JeGeom.refine!(ref, [target])
+        expected = JeGeom.forest_leaves(ref)
+        JeGeom.destroy!(ref)
+        for order in (:input, :morton)
+            F = JeGeom.P4estForest(md, CTX; tree_order = order, scheme = :ncf)
+            ids = F.roots.tree_to_cell
+            @test (ids == 1:n) == (order == :input)
+            @test F.roots.cell_to_tree[ids] == 1:n
+            JeGeom.refine!(F, filter(==(target), JeGeom.local_cells(F)))
+            JeGeom.partition!(F; allow_coarsening = true)
+            @test JeGeom.lnodes_numbering(F, 1).cells == JeGeom.local_cells(F)
+            path = MPI.bcast(JeGeom.rank(CTX) == 0 ? tempname() : "", 0, comm)
+            JeGeom.save_forest(F, path)
+            MPI.Barrier(comm)
+            G = JeGeom.load_forest(md, path; scheme = :ncf)
+            @test JeGeom.forest_leaves(G) == expected
+            @test G.roots.tree_to_cell == ids
+            full = JeGeom.local_cells(G)
+            offsets = JeGeom.global_first_quadrant(F)
+            r = JeGeom.rank(CTX) + 1
+            @test JeGeom.local_cells(F) == full[offsets[r]+1:offsets[r+1]]
+            @test all(t -> full[t[3].gid] == t[4] && t[3].tree == t[4].tree,
+                      JeGeom.face_table(F))
+            JeGeom.coarsen!(G, JeGeom.cell_children(target))
+            @test JeGeom.forest_leaves(G) == original
+            JeGeom.destroy!(G)
+            JeGeom.destroy!(F)
+            MPI.Barrier(comm)
+            JeGeom.rank(CTX) == 0 && rm(path)
+        end
+    end
+end
+
 @testset "p4est forest 2d" begin
     mdp, per = _forest_fixture()
 
