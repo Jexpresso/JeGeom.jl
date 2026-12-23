@@ -1,98 +1,83 @@
-# JeGeom
+# JeGeom.jl
 
-A standalone spectral-element mesh library: gmsh I/O, SEM high-order meshes and
-adaptive refinement. No physics or time integration.
+JeGeom reads Gmsh meshes, builds spectral-element geometry and manages
+adaptive forests. Jexpresso uses JeGeom for mesh construction, partitioning
+and restart. The solver handles field transfer, MPI assembly, time integration
+and device storage.
 
-## Status
-
-| module | status |
+| Mesh | Support |
 |---|---|
-| `io/gmsh.jl` — MSH 2.2/4.1, linear line/tri/quad/tet/hex, physical groups | done |
-| `mesh/Mesh.jl` — `Dp × nnode` coordinates, CSR cells, cell measures | done |
-| `mesh/Topology.jl` — unique edges/faces, incidence, boundary, `FaceLabeling` | done |
-| `mesh/Periodicity.jl`, `Periodicity3D.jl` — periodic pairs, D4 face pairing, DOF maps | done |
-| `sem/basis.jl` — LGL nodes, weights, derivative matrix | done |
-| `sem/highorder.jl` — Quad4 high-order mesh (flat and shell) | done |
-| `sem/highorder3d.jl` — Hex8 high-order mesh | done |
-| `sem/exact_geometry.jl` — shell projection, latitude snap | done |
-| `sem/metrics.jl` — element Jacobian and grid-quality range | done |
-| `amr/QuadForest.jl` — serial 2D forest (reference backend), periodic-aware refinement | done |
-| `amr/Backend.jl` — `AbstractForest{D}`, `Cell`, `Connectivity`, `FaceNeighbor` | interface frozen |
-| `amr/P4estForest.jl` — p4est 2D/3D backend: connectivity, adapt/coarsen/balance, face neighbours, ghost, periodic closure | done |
-| `partition/lnodes.jl` — parallel Lobatto-node global numbering (p4est lnodes) | done |
-| `partition/partition_forest.jl` — periodic-aware weighted Morton partition (`QuadForest` + `P4estForest`) | done |
-| regression against reference fingerprints | done |
-| triangle/tet high-order | linear only (SEM high order is tensor-product Q/H) |
-| ghost data exchange in CG, Jexpresso integration | next |
+| ASCII MSH 2.2 and 4.1 | Linear lines, triangles, quadrilaterals, tetrahedra and hexahedra, with physical groups |
+| Quad4 | High-order planar and embedded surface elements, including spherical projection and latitude boundaries |
+| Hex8 | High-order volume elements with oriented faces |
+| Tri3 and Tet4 | Linear geometry and topology only |
+| Adaptive grids | Distributed quadtrees and octrees through P4est.jl, plus a serial 2D reference implementation |
 
-MPI is used from the start: every entry point takes a `JeGeom.Context`, and
-`read_gmsh` parses on rank 0 and broadcasts.
+## Read a mesh and build a shell
 
-## Quick start
+Use Julia 1.11 or a compatible later release. Run the commands from the
+JeGeom checkout. Set `JEGEOM_MSH_ROOT` to the `problems` directory of a
+[Jexpresso](https://github.com/smarras79/Jexpresso) checkout containing
+the example meshes.
+
+```bash
+export JEGEOM_MSH_ROOT=/path/to/Jexpresso/problems
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+Start a single Julia process with `julia --project=.` in that shell.
 
 ```julia
 using JeGeom
 
 ctx = JeGeom.init!()
-md  = read_gmsh(ctx, "north_atlantic_20-100km_20S-75N.msh")
+path = joinpath(ENV["JEGEOM_MSH_ROOT"], "ShallowWater",
+                "NorthAtlanticReducedGravity20S75N",
+                "north_atlantic_20-100km_20S-75N.msh")
+md = read_gmsh(ctx, path)
+m = domain(md)
+@assert ncell(m) == 26968
 
-domain(md)      # Mesh{2,3,Quad4,Float64}: 28 571 nodes, 26 968 cells
-topology(md)    # 55 544 edges, 3 216 boundary edges; labels coast/south/north
-
-hm = build_high_order(md, 4)               # 437 915 nodes
-R, lon, lat = project_to_shell!(hm)
-north = findfirst(==("north"), labels(domain(md)).tag_to_name)
-snap_boundary_to_latitude!(hm, north, deg2rad(75))
-
-md1 = refine_uniform(md, 1)                # 107 872 cells, 111 083 nodes
-hm1 = build_high_order(md1, 4)             # 1 738 811 nodes
-project_to_shell!(hm1; radius = R)
-
+hm = build_high_order(md, 4)
+@assert npoin(hm) == 437915
+radius, lon, lat = project_to_shell!(hm)
+north = findfirst(==("north"), labels(m).tag_to_name)
+snap_boundary_to_latitude!(hm, north, deg2rad(75.0))
 write_vtu(hm, "na_nop4")
 ```
 
-## Tests
+Open `na_nop4.vtu` to inspect the geometry. The
+[shell example](examples/na_shell.jl) also refines every cell once and
+builds a second high-order mesh with 107,872 elements and 1,738,811 nodes.
 
-Set `JEGEOM_MSH_ROOT` to the `problems` directory of a Jexpresso checkout.
-The default is `../Jexpresso/problems` relative to this repository.
-For reference comparisons, place `na.jld2`, `theta.jld2` and `hex3d.jld2` in
-the local `test/data/` directory. Only these comparisons are skipped when
-the directory is absent.
+## Choose a mesh operation
+
+- Use `domain(md)` for coordinates and cells, and `topology(md)` for
+  incidence tables, boundary entities and physical labels. The reader
+  parses on rank zero and broadcasts the result on the context communicator.
+- Use `refine_uniform(md, 1)` for a single uniform split. For local changes,
+  repartitioning and checkpoints, follow the [AMR guide](docs/amr.md).
+- For translated boundaries, follow the [periodicity guide](docs/periodicity.md).
+  The geometry keeps the image nodes. The solution can share one degree of
+  freedom per orbit. The forest supports both matched and nonconforming seams.
+
+The reader numbers nodes in file order. The distributed forest can reorder
+roots for locality while preserving the original coarse cell index in
+`Cell.tree`. Use `local_cells(F)` to index arrays stored in p4est order.
+
+## Run the tests
+
+Keep `JEGEOM_MSH_ROOT` set. The tests use meshes from the ShallowWater,
+CompEuler, RadiativeTransfer, AdvDiff and Elasticity directories. The
+two-rank command uses the MPI launcher selected by MPI.jl.
 
 ```bash
-export JEGEOM_MSH_ROOT=/path/to/Jexpresso/problems
-julia --project=. -e 'using Pkg; Pkg.instantiate()'
 julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=. -e 'using MPI; run(`$(MPI.mpiexec()) -n 2 $(Base.julia_cmd()) --project=. test/runtests.jl`)'
 ```
 
-On 2+ ranks:
-
-```bash
-julia --project=. -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --project=. test/runtests.jl`)'
-```
-
-The reference fingerprints in `test/data/` are compared in a numbering-invariant
-way (sorted cell corner coordinates, physical-group labels per dimension).
-
-## Periodicity
-
-The periodic design is in [docs/periodicity.md](docs/periodicity.md). Summary:
-
-* the mesh keeps image nodes; the solution has one DOF per periodic orbit
-  (`dof_of_node`);
-* the forest `Connectivity` carries periodic face glues from the start;
-* AMR uses periodic-aware marking first (conforming periodic faces); periodic
-  non-conforming faces are a later extension.
-
-## AMR
-
-The AMR layer is documented in [docs/amr.md](docs/amr.md). The production
-backend is p4est (through `P4est.jl`); the serial `QuadForest` implements the
-same `AbstractForest` interface and serves as a single-rank reference.
-
-## Design rules
-
-* Deterministic numbering: nodes follow file order; no hidden renumbering.
-* Physics-free: plain arrays; no RHS, time stepping or GPU code.
-* Backend-agnostic AMR: `AbstractForest{D}`.
-* MPI-first: rank-0 read + broadcast; deterministic partitions.
+The [reference checks](test/test_golden.jl) use JLD2 and three external
+fingerprints in `test/data/` named `na.jld2`, `theta.jld2` and `hex3d.jld2`.
+They compare cell corners and physical labels independently of numbering.
+The public checkout skips these checks when the data directory is absent.
+A direct script invocation also skips them if JLD2 is unavailable.

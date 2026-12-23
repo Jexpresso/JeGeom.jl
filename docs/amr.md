@@ -1,143 +1,179 @@
-# AMR 层：森林接口与 2D 实现
+# Adaptive mesh refinement
 
-状态：参考 `QuadForest`（2D，含自适应用、2:1 balance、周期方案 A、周期感知分区）保留为
-串行 oracle；**p4est 后端 2D/3D 已完成**：connectivity、leaves、refine/coarsen/balance、
-周期方案 A（跨 rank 闭包）、`forest_mesh`、face-neighbour/ghost 查询、
-`lnodes` 并行节点编号。周期面的设计约定见 `periodicity.md`。
+Use `P4estForest` for distributed Quad4 and Hex8 meshes. It wraps p4est
+in two dimensions and p8est in three. A quadrilateral surface embedded
+in three dimensions still uses a quadtree. `QuadForest` provides a serial
+2D reference implementation of the same `AbstractForest{D}` interface.
 
-## 1. 数据结构
+## Refine, balance and save
 
-- `Cell{D}`：`(anchor, tree, level)`。`anchor` 是树坐标系 `[0, 2^max_forest_level)^D`
-  中单元的下角；每棵树的根是 `(0,0)`、level 0。
-- `Connectivity{D}`：粗网格树之间的面 glue（`neighbor` / `neighbor_face` /
-  `perm` / `flip`）。周期面在这里就是普通 glue，refine/balance/ghost 天然可见。
-  面编号 `f = 2d + s`（d 为法向轴，s=0/-、1/+），数组里 1-based。
-- `FaceNeighbor{D}`：`r[perm[d]] = scale[d]*ξ[d] + shift[d]`，把本叶参考坐标映到
-  邻居参考坐标；`lo/hi` 是共享片在本叶参考坐标中的范围（非协调面时是半面等）。
-  `owner` 与 `gid` 留给 MPI 层。
-- `CellRelation`：`(kind, new, old)`，`kind ∈ {:same, :refined, :coarsened}`；
-  `:coarsened` 时 `old` 是合并前的多个叶。
+The example uses the 10 by 10 mesh from the Jexpresso thermal bubble case.
+Set `JEGEOM_MSH_ROOT` as shown in the [setup instructions](../README.md).
+Start in a writable directory with a fresh checkpoint name. For an MPI
+run, use a directory visible to all ranks. Every rank must participate in
+the same sequence of collective operations, even with an empty mark list.
 
-## 2. 2D 森林（`QuadForest`）
+```julia
+using JeGeom
 
-叶子按 `cell_key = (tree, level, anchor...)` 排序，`index::Dict` 提供 O(1) 查找。
+ctx = JeGeom.init!()
+path = joinpath(ENV["JEGEOM_MSH_ROOT"], "CompEuler", "theta",
+                "hexa_TFI_10x10.msh")
+md = read_gmsh(ctx, path)
+F = P4estForest(md, ctx)
+try
+    marks = filter(c -> c.tree == 1, local_cells(F))
+    refine!(F, marks)
+    balance!(F)
+    partition!(F; allow_coarsening=true)
+    @assert last(global_first_quadrant(F)) == 103
+    save_forest(F, "theta.p4est")
+finally
+    destroy!(F)
+end
+```
 
-邻面查找不用几何搜索，而用 **face entity registry**：
+One root becomes four children. The other 99 roots stay at level zero.
+To load on a different number of ranks, recreate `ctx` and `md` in the new
+job and execute the following block on all ranks.
 
-- 每个叶面属于一个一维实体：
-  - 叶面落在树边界上 → 实体是粗网格边（`-edge id`），周期的两条边共享
-    同一个代表边 id；`E` 是从代表边规范方向量起的坐标（0..2^30）。
-  - 叶面在树内部 → 实体是 `(tree, axis, fixed coordinate)`，`E` 是切向坐标。
-- registry 把每个实体映射到覆盖它的叶面列表 `(cell, face, E0, E1)`。
-- 两个叶面相邻当且仅当 `E` 区间重叠。由此直接得到：
-  - 协调面：两条区间完全重合；
-  - 非协调面：一条区间是另一条的一半/两半（2:1 后最多差一级）；
-  - 周期面：两侧天然落在同一实体上，无需事后几何配对。
+```julia
+G = load_forest(md, "theta.p4est"; comm=JeGeom.comm(ctx))
+try
+    offsets = global_first_quadrant(G)
+    @assert last(offsets) == 103
+    @assert length(local_cells(G)) == offsets[rank(ctx)+2] - offsets[rank(ctx)+1]
+finally
+    destroy!(G)
+end
+```
 
-仿射映射由区间推出（`r = h/hn`，切向 `±r`，法向 `-1`），与坐标无关，
-所以曲面/嵌入网格（Dp=3 的球壳）同样适用。
+The default communicator for `load_forest` is `MPI.COMM_SELF`. Supply the
+simulation communicator for a distributed restart. For a periodic mesh also
+supply the same `per` and `scheme` used at construction. Keep the original
+coarse mesh. The checkpoint stores the forest and its connectivity. The
+application saves solution fields and time history separately.
 
-## 3. 自适应操作（方案 A）
+## Choose the right identifier
 
-- `scheme = :symmetric`（默认）/`:ncf`（见 `periodicity.md` §4.3）：`:symmetric`
-  下
-  `refine!(F, cells; periodic=true)` 标记的叶子 + 周期伙伴（传递闭包）一起加密，
-  周期面永远共形；`:ncf` 下周期面允许非协调，按普通 NCF 面处理（2:1 仍由
-  `balance!` 保证）。
-- `coarsen!(F, cells; periodic=true)`：先把标记提升为完整 family（四个兄弟都标），
-  再让周期伙伴连同其 family 一起 coarsen。否则另一侧只剩部分孩子，周期面会
-  非协调。
-- `balance!`：按 registry 检查同一实体上任意两片，层级差 > 1 就把粗的一侧加密；
-  周期实体上还要求两侧层级相等（方案 A 的不变量）。只加密，必然终止。
+| Value | Meaning | Typical use |
+|---|---|---|
+| `Cell.tree`, `FaceNeighbor.tree` | One-based original coarse cell index | Read geometry and physical tags |
+| `cell_key(c)` | Original tree, level and integer anchor | Match the same leaf across partitions |
+| `local_cells(F)[i]` | Local leaf at one-based position `i` in p4est storage | Index element arrays and `lnodes_numbering(F, degree).cells` |
+| `global_first_quadrant(F)[r+1] + i` | One-based global leaf number for local position `i` on zero-based rank `r` | Match `FaceNeighbor.gid` and fields on this forest |
+| `forest_leaves(F)` | Local leaves sorted by `cell_key` | Compare leaf sets in a stable order |
 
-## 4. 几何与输出
+A leaf's global position can change after adaptation. A local array in
+p4est order must stay aligned with `local_cells(F)` even when the key-sorted
+order differs. Each `Cell{D}` has a lower corner `x` in integer tree
+coordinates and a side length of `cell_length(c)`. A root spans
+`[0, 2^max_forest_level)` on each axis. `cell_parent` and `cell_children`
+operate on these coordinates.
 
-- `cell_coords(F, c)`：粗单元四角双线性插值得到叶角点；若粗网格是球壳
-  （所有顶点满足 `|x| = R`），角点再径向投影到 `R`。
-- `forest_mesh(F)`：生成线性 Quad4 网格。顶点按坐标合并（悬挂点和周期镜像
-  都不会被误并），边界叶面继承粗网格的物理 tag。
-- `rebuild_high_order(md, nop)` 可直接用于 `forest_mesh` 的结果；
-  `attach_periodicity` 可以在加密后的网格上重新自动配对（周期面共形时成立）。
+### Root order and older checkpoints
 
-## 5. 测试
+New forests default to `tree_order=:morton`. JeGeom averages each root's
+Cartesian corner coordinates, quantizes the centroids in a common bounding
+cube with 21 bits per axis and interleaves the bits. Missing axes are zero.
+Spherical shells use all three Cartesian coordinates. Equal keys retain
+input order. Use `tree_order=:input` to keep the original order.
 
-`test/test_forest.jl`：均匀加密、自适应/NCF 映射、2:1 balance、周期 refine/coarsen
-对称性、重启、球壳投影、加密后高阶 + 周期 DOF 图。
+When roots move, `save_forest` writes a version tag and the original cell
+index of each tree into the connectivity attributes of the same file.
+`load_forest` restores both mappings and checks the tree count and vertex
+connectivity. Older files without these attributes retain input order so
+the stored field positions remain valid. The file omits the MPI partition.
 
-## 6. 分区 / load balancing
+## Adaptation and data transfer
 
-`partition_forest(F, np; periodic_aware=true, weights=nothing)`：叶子按 Morton
-连续分块，`weights` 可以是 `nothing`、按 `forest_leaves(F)` 排的向量或
-`cell -> weight` 函数（按权重而非叶子数均衡负载）。周期感知模式下先用
-union-find（`leaf_components`）把周期伙伴并成组，再整组分配，保证周期弧
-不跨 rank（周期 halo 为空）。`Partition.cell_to_rank` 以 `forest_leaves(F)`
-为下标。球壳网格用 (lon, lat) 做 Morton 键。`QuadForest` 与 `P4estForest`
-（2D/3D，后者针对串行/复制森林）都支持；`P4estForest` 的周期组由周期树面
-与 p4est face table 得到。
+1. Mark local leaves for `refine!` or `coarsen!`. Refinement creates four
+   children in 2D and eight in 3D. Coarsening requires an available family
+   of sibling leaves. Submit complete sibling families to request a merge.
+2. Call `balance!(F)` to limit the level difference across faces to one.
+   The [periodic scheme](periodicity.md) controls whether partners must
+   also match levels. Balancing can add leaves beyond the original marks.
+3. Call `partition!(F; allow_coarsening=true)` to redistribute leaves while
+   keeping coarsenable families together. This changes local ordering and
+   ownership. Refresh face tables, node numbers and communication maps.
+4. Transfer fields using the old and new mesh descriptions. `CellRelation`
+   records a new cell, its old cells and a kind of `:same`, `:refined` or
+   `:coarsened`. A single refine call's return value cannot describe all
+   changes from balancing and repartitioning.
 
-## 7. p4est 后端（`P4estForest`）
+Jexpresso transfers state and reference fields across ranks and rebuilds
+the metrics and constraints. Its spherical solver also transfers both
+DynSGS history levels. On GPU runs the solver rebuilds device storage
+when the mesh changes. JeGeom owns the mesh operations.
 
-`src/amr/P4estForest.jl` 把 p4est 藏在 `AbstractForest{D}` 后面（P4est.jl 绑定）：
+## Connectivity and face maps
 
-- **connectivity 由粗网格生成**：顶点 + `tree_to_vertex` 来自我们的 MeshData，
-  `p4est_connectivity_complete` 从共享顶点推导内部面邻居；边界按 p4est 2.x
-  语义写成**自引用** `(tree, face)`。
-- **周期缝**在 complete 之后显式补上：partner tree/face 来自我们的
-  `coarse_faces`，方向 `o = (face_sign 相同 ? 0 : 1)`，编码
-  `tree_to_face = face + 4*o`（2D）。
-- leaves = 本 rank 的 p4est quadrants，转成我们的 `Cell{2}`；`forest_leaves`
-  与参考 `QuadForest` 在 level 0/1 逐单元一致（测试）。
-- `refine!/coarsen!/balance!` 先做周期闭包（用临时 QuadForest 视图，方案 A），
-  再调用 p4est 的 C 回调（marks 放在模块级 `Ref{Set}` 中，回调是顶层函数）。
-- `forest_mesh` 复用 QuadForest 的几何/tag 代码（p4est 只提供单元集合）。
+`Connectivity{D}` describes the neighbouring tree, face and signed axis
+permutation. The face query functions use zero-based face numbers
+`2*d + s`, with zero-based axis `d` and side `s` equal to 0 or 1. Julia
+arrays use one-based indices. In 2D, faces 0 and 1 are normal to the
+first axis and faces 2 and 3 to the second.
 
-connectivity 构造（2D/3D 相同思路）：
-- 先用 `_quotient_vertices` 把周期镜像顶点并成商顶点，`p4est_connectivity_complete`
-  由共享顶点推导内部面邻居和 corner/edge incidence（这是 lnodes 周期共节点所必需的）；
-- 然后**所有面的 glue（内部面 + 周期缝）用我们自己的数据覆盖**：2D 来自
-  `coarse_faces`，3D 由拓扑共享节点 + D4 角点对应反查 p8est orientation
-  （`p8est_connectivity_face_neighbor_corner`）。不能只靠 complete 的面匹配：
-  3D 周期盒子中两片共面面片在商顶点下会共享全部 4 个顶点，complete 会误配。
+- `face_kind(F, c, f)` returns `:boundary`, `:interior` or `:periodic`.
+  `face_neighbors(F, c, f)` returns the adjacent leaves covering a face.
+  On a distributed `P4estForest`, build `face_table(F)` collectively
+  before looping over local cells. Avoid calling `face_neighbors` or
+  `face_kind` inside rank-local loops. A query can rebuild the ghost
+  layer and require MPI calls that other ranks never enter.
+- A `FaceNeighbor` maps current reference coordinates to the neighbour by
+  `r[perm[d]] = scale[d] * ξ[d] + shift[d]`. Its `lo` and `hi` delimit
+  the shared piece in current coordinates. A ghost entry includes the
+  remote owner and global leaf number.
+- `face_interpolation_weights(basis, nb, f)` evaluates neighbour data at
+  local face nodes. It accounts for orientation and tangential scaling.
+  See [periodic and hanging faces](periodicity.md) for assembly details.
 
-face-neighbour 表（`_face_table`）：
-- 读 `p4est_mesh_new` 的 `quad_to_quad`/`quad_to_face`/`quad_to_half` 编码（同尺寸 /
-  粗邻居 / 悬挂细邻居 / 边界自引用），用 connectivty 的 corner map 拟合树面切向仿射
-  映射，再与叶子的树坐标合成 `FaceNeighbor`（含 `perm/scale/shift/lo/hi`）；
-- ghost 邻居也进表：从 ghost 层的 quadrant（`p.piggy3.which_tree`）和
-  `mesh.ghost_to_proc` 取树号和 owner rank；
-- 周期闭包（refine/coarsen）与 balance 的周期同层检查都在全表上做；多 rank 时
-  closure 通过 `MPI.gather`+`bcast` 交换活动集合直到收敛，各 rank 只标自己的 local leaves。
+The p4est backend builds incidence from shared vertices, identifying
+periodic copies for connectivity. It then assigns explicit face pairs
+from the coarse topology. This resolves cases where different faces share
+the same set of periodic vertex representatives. On Hex8 meshes the
+corner correspondence determines the p8est orientation.
 
-并行节点编号（`src/partition/lnodes.jl`）：
-- `lnodes_numbering(F, degree)` 包装 `p4est_lnodes_new`/`p8est_lnodes_new`：
-  `element_nodes`（LGL 网格与我们的高阶 conn 顺序一致，x 最快）、owned/nonlocal 节点、
-  `global_node_ids`；2D 周期环面对应 1024 个全局节点、3D 27-hex 对应 343 个，
-  与串行 `build_high_order` + 周期 DOF 图的划分逐节点一致（单/2 rank 测试）。
+The serial `QuadForest` instead groups leaf edges by coarse edge or by
+tree, axis and fixed coordinate. Two leaf edges are neighbours when their
+intervals overlap on that entity. The same test works on planar and
+embedded surfaces.
 
-3D 部分（同一文件）：
-- `p8est_connectivity_new(nv, nt, 0, 0, 0, 0)` + 顶点/`tree_to_vertex`（p8est 角点
-  顺序 x+2y+4z）+ 自引用边界，`p8est_connectivity_complete` 推导内部面邻居。
-- 周期缝用 `Periodicity3D.periodic_face_pairs` 的 D4 角点映射，调用 p8est 的
-  `p8est_connectivity_face_neighbor_corner` 反查出 orientation `o∈0..3`
-  （p8est 只允许立方体旋转，不允许镜像），编码 `tree_to_face = nface + 6*o`，
-  两侧用同一个 `o`。
-- `forest_leaves` / `nleaves` / `refine!` / `coarsen!` / `balance!` / `forest_mesh`
-  （三线性插值、按坐标合并顶点、继承面 tag）均已实现；3D 周期方案 A 闭包由
-  face-neighbor 查询完成，`periodic=true` 时保持周期面共形。
-- 森林 checkpoint：`save_forest(F, filename)` / `load_forest(md, filename;
-  per, scheme)`；周期/NCF 配置由 `per`、`scheme` 恢复，`face_kind`/`face_neighbors`
-  与保存前一致。
+## Geometry, numbering and partitioning
 
-## 8. NCF 工具
+On `QuadForest`, `cell_coords(F, c)` interpolates coarse corners in tree coordinates.
+For a spherical Quad4 mesh, new corners are projected to the sphere.
+`forest_mesh(F)` rebuilds linear geometry and inherits physical tags.
+Use `build_high_order` for tensor-product LGL nodes. A curved boundary
+such as a line of constant latitude also needs its boundary constraint
+after refinement.
 
-- `face_kind(F, c, f) -> :periodic | :interior | :boundary`（两个后端都有）。
-- `face_interpolation_weights(basis, nb, f)`（`amr/ncf.jl`）：从邻居面节点值到
-  本面节点值的 LGL 插值矩阵（2D 向量、3D 张量积 + 轴置换），对同层/悬挂/
-  周期面都适用，次数 ≤ nop 的多项式精确。
+`lnodes_numbering(F, degree)` exposes p4est's parallel Lobatto numbering.
+Columns of `element_nodes` follow local element order, with the first
+reference axis varying fastest. The first `owned_count` local node IDs
+belong to this rank. `global_node_ids` includes the global IDs of remote
+nodes. Hanging-node codes describe dependencies on independent nodes.
 
-## 9. 说明
+For geometric entities identified by unique local integer keys,
+`number_keys(keys, comm)` returns contiguous global IDs, the lowest rank
+holding each key and the global count. Rebuild these arrays on the new
+communicator after restart.
 
-- Tri3/Tet4 只做线性读取/topology：SEM 高阶是张量积 LGL（Quad4/Hex8），
-  没有三角形/四面体基。
-- 下一步属于集成层：把 p4est 森林 + `lnodes` 编号 + 周期 DOF 图接进 Jexpresso 的
-  网格/CG 层（P4），以及 GPU 化。
+`partition_forest(F, np; periodic_aware=true, weights=nothing)` computes
+a partition plan for serial or replicated forests. It groups periodic
+partners before splitting the Morton sequence. Weights may be a vector
+in `forest_leaves` order or a function of a cell. For spherical
+`QuadForest` meshes the planner uses longitude and latitude. For
+`P4estForest` it uses Cartesian x and y in 2D and all three axes in 3D.
+These leaf keys are separate from the root keys used at construction.
+Distributed `partition!` uses native p4est partitioning and may split
+periodic partners across ranks.
+
+## Regression tests
+
+The [forest tests](../test/test_forest.jl) cover the serial reference,
+geometry and adaptation. The [p4est tests](../test/test_p4est.jl) exercise
+root ordering, remapping, checkpoint compatibility and face queries.
+The [numbering tests](../test/test_lnodes.jl) and
+[partition tests](../test/test_partition_forest.jl) check the corresponding
+node and ownership maps.
